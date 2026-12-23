@@ -81,6 +81,7 @@ def test_labels_stay_on_the_image(x: int, y: int) -> None:
     box = ImageChops.difference(image, Image.new("RGB", image.size, TILE_COLOR)).getbbox()
     assert box is not None
     assert box[0] > 0 and box[1] > 0 and box[2] < 300 and box[3] < 300
+    assert not box[0] <= x < box[2], "the label covers its marker"
 
 
 @pytest.mark.parametrize("basemap", BASEMAPS)

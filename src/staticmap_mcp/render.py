@@ -112,7 +112,7 @@ def render(
     for marker in markers:
         if marker.label:
             x, y = tile_map.pixel(marker.lon, marker.lat)
-            _draw_label(draw, marker.label, x + 10, y, font, image.size)
+            _draw_label(draw, marker.label, x, y, font, image.size)
     _draw_credit(draw, basemap.credit, image.size)
     return image
 
@@ -130,11 +130,13 @@ def _label_font(size: int) -> Font:
 def _draw_label(
     draw: ImageDraw.ImageDraw, text: str, x: float, y: float, font: Font, size: tuple[int, int]
 ) -> None:
-    """Draws `text` in a box from `x`, centred on `y`, moved as needed to stay on the image."""
+    """Draws `text` in a box beside the marker at `x`, `y`: on its right, or its left at the edge."""
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     width, height = right - left, bottom - top
-    x = max(4, min(x, size[0] - width - 5))
-    y = max(4, min(y - height / 2, size[1] - height - 5))
+    x_max, y_max = size[0] - width - 5, size[1] - height - 5
+    x = x + 10 if x + 10 <= x_max else x - 10 - width
+    x = max(4, min(x, x_max))
+    y = max(4, min(y - height / 2, y_max))
     draw.rectangle((x - 3, y - 3, x + width + 3, y + height + 3), fill="white", outline="gray")
     draw.text((x - left, y - top), text, fill="black", font=font)
 
