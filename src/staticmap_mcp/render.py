@@ -130,7 +130,7 @@ def _label_font(size: int) -> Font:
 def _draw_label(
     draw: ImageDraw.ImageDraw, text: str, x: float, y: float, font: Font, size: tuple[int, int]
 ) -> None:
-    """Draws `text` in a box beside the marker at `x`, `y`: on its right, or its left at the edge."""
+    """Draws `text` in a box beside the marker at `x`, `y`: on its right where that fits."""
     left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
     width, height = right - left, bottom - top
     x_max, y_max = size[0] - width - 5, size[1] - height - 5
