@@ -1,132 +1,115 @@
-import math
+"""The MCP server and its one tool."""
+
+import io
+from importlib.metadata import version
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from mcp.server.fastmcp import FastMCP
-from PIL import ImageDraw, ImageFont
-from staticmap import CircleMarker, Line, StaticMap
+from mcp.server import MCPServer
+from mcp.server.mcpserver import Image
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from PIL import ImageColor
+from pydantic import BaseModel, Field
 
-mcp = FastMCP("staticmap")
+from .render import BASEMAPS, Point, render
 
-BASEMAPS = {
-    "osm": "https://a.tile.openstreetmap.org/{z}/{x}/{y}.png",
-    "topo": "https://tile.opentopomap.org/{z}/{x}/{y}.png",
-    "cycle": "https://a.tile-cyclosm.openstreetmap.fr/cyclosm/{z}/{x}/{y}.png",
-    "humanitarian": "https://a.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
-}
+# The Web Mercator projection that map tiles use ends here.
+MAX_LAT = 85.05
+
+mcp = MCPServer("staticmap", title="Static Map", version=version("staticmap-mcp"))
 
 
-@mcp.tool()
-async def render_route_map(
-    coordinates: list[list[float]],
-    output_path: str,
-    markers: list[dict] | None = None,
-    width: int = 800,
-    height: int = 600,
-    line_color: str = "black",
-    line_width: int = 3,
-    basemap: Literal["osm", "topo", "cycle", "humanitarian"] = "osm",
-) -> str:
-    """Render a route on an OpenStreetMap tile map and save as PNG.
+class Marker(BaseModel):
+    lon: Annotated[float, Field(ge=-180, le=180)]
+    lat: Annotated[float, Field(ge=-MAX_LAT, le=MAX_LAT)]
+    label: str = ""
 
-    Args:
-        coordinates: Route as list of [longitude, latitude] pairs, e.g. [[-17.1, 28.1], [-17.2, 28.2]]
-        output_path: File path to save the PNG image (parent directories created automatically)
-        markers: Optional list of named points, each with "lon", "lat", and "label" keys
-        width: Image width in pixels (default 800)
-        height: Image height in pixels (default 600)
-        line_color: Route line colour (default "black")
-        line_width: Route line width in pixels (default 3)
-        basemap: Map tile style — "osm" (default), "topo" (terrain/hiking), "cycle" (cycling), "humanitarian"
-    """
-    if not coordinates or len(coordinates) < 2:
-        return "Error: coordinates must contain at least 2 [lon, lat] pairs."
 
-    tile_url = BASEMAPS.get(basemap, BASEMAPS["osm"])
-    m = StaticMap(width, height, padding_x=20, padding_y=20, url_template=tile_url)
+# A route from GeoJSON may carry a height after each longitude and latitude.
+Position = Annotated[list[float], Field(min_length=2, max_length=3)]
 
-    # Draw route line
-    line_coords = [(c[0], c[1]) for c in coordinates]
-    m.add_line(Line(line_coords, line_color, line_width))
 
-    # Add markers
-    if markers:
-        for marker in markers:
-            lon = marker.get("lon")
-            lat = marker.get("lat")
-            if lon is not None and lat is not None:
-                m.add_marker(CircleMarker((lon, lat), "red", 8))
-
-    # Render map
-    image = m.render()
-
-    # Draw text labels on markers
-    if markers:
-        draw = ImageDraw.Draw(image)
-        try:
-            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 12)
-        except (OSError, IOError):
-            font = ImageFont.load_default()
-
-        for marker in markers:
-            lon = marker.get("lon")
-            lat = marker.get("lat")
-            label = marker.get("label", "")
-            if lon is None or lat is None or not label:
-                continue
-
-            # Convert geo coordinates to pixel coordinates
-            px, py = _geo_to_pixel(m, lon, lat)
-
-            # Draw label with background for readability
-            bbox = draw.textbbox((0, 0), label, font=font)
-            tw = bbox[2] - bbox[0]
-            th = bbox[3] - bbox[1]
-            label_x = px + 10
-            label_y = py - th // 2
-
-            # Keep label on screen
-            label_x = min(label_x, width - tw - 4)
-            label_y = max(4, min(label_y, height - th - 4))
-
-            draw.rectangle(
-                [label_x - 2, label_y - 2, label_x + tw + 2, label_y + th + 2],
-                fill="white",
-                outline="gray",
+@mcp.tool(
+    title="Render a route map",
+    annotations=ToolAnnotations(
+        read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=True
+    ),
+    structured_output=False,
+)
+def render_route_map(
+    coordinates: Annotated[
+        list[Position],
+        Field(
+            min_length=2,
+            description="The route as [longitude, latitude] pairs: [[-17.1, 28.1], [-17.2, 28.2]]",
+        ),
+    ],
+    output_path: Annotated[
+        str | None,
+        Field(
+            description="Where to save the map, ending in .png. Replaces a file already there. "
+            "Leave out to get the image itself back"
+        ),
+    ] = None,
+    markers: Annotated[list[Marker] | None, Field(description="Points to mark and label")] = None,
+    width: Annotated[int, Field(ge=256, le=2048, description="Pixels")] = 800,
+    height: Annotated[int, Field(ge=256, le=2048, description="Pixels")] = 600,
+    line_color: Annotated[
+        str, Field(description='Colour name or hex code, such as "red" or "#ff0000"')
+    ] = "black",
+    line_width: Annotated[int, Field(ge=1, le=30, description="Pixels")] = 3,
+    basemap: Annotated[
+        Literal["osm", "topo", "cycle", "humanitarian"],
+        Field(description="Map style. topo suits hiking and cycle suits cycling"),
+    ] = "osm",
+) -> str | Image:
+    """Draw a route on a map, zoomed to fit it, as a PNG image."""
+    route = [(position[0], position[1]) for position in coordinates]
+    for lon, lat in route:
+        if abs(lon) > 180 or abs(lat) > MAX_LAT:
+            raise ToolError(
+                f"[{lon}, {lat}] is not on the map. Give each point as [longitude, latitude]."
             )
-            draw.text((label_x, label_y), label, fill="black", font=font)
+    try:
+        ImageColor.getrgb(line_color)
+    except ValueError as error:
+        raise ToolError(f"{line_color!r} is not a colour. Use a name or a hex code.") from error
 
-    # Save
-    out = Path(output_path).resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    image.save(str(out), "PNG")
+    path = Path(output_path).expanduser().resolve() if output_path else None
+    if path and path.suffix.lower() != ".png":
+        raise ToolError("output_path must end in .png")
 
-    return str(out)
+    try:
+        image = render(
+            route,
+            [Point(m.lon, m.lat, m.label) for m in markers or []],
+            width=width,
+            height=height,
+            line_color=line_color,
+            line_width=line_width,
+            basemap=BASEMAPS[basemap],
+        )
+    except RuntimeError as error:
+        raise ToolError(
+            f"Some {basemap} map tiles could not be downloaded. Try again soon, or use another "
+            "basemap."
+        ) from error
+
+    if path is None:
+        png = io.BytesIO()
+        image.save(png, "PNG")
+        return Image(data=png.getvalue(), format="png")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        image.save(path, "PNG")
+    except OSError as error:
+        raise ToolError(f"Could not save to {path}: {error.strerror}") from error
+    return str(path)
 
 
-def _geo_to_pixel(m: StaticMap, lon: float, lat: float) -> tuple[int, int]:
-    """Convert geographic coordinates to pixel position on the rendered image.
-
-    After render(), staticmap sets m.x_center and m.y_center (tile-space
-    coordinates for the center of the image) and m.zoom.
-    """
-    zoom = m.zoom
-    n = 2**zoom
-    tile_size = m.tile_size
-
-    # Convert lon/lat to tile-space coordinates (same formula staticmap uses)
-    x_tile = (lon + 180.0) / 360.0 * n
-    lat_rad = math.radians(lat)
-    y_tile = (1.0 - math.log(math.tan(lat_rad) + 1.0 / math.cos(lat_rad)) / math.pi) / 2.0 * n
-
-    # m.x_center / m.y_center are the tile-space coords of the image center
-    px = int((x_tile - m.x_center) * tile_size + m.width / 2)
-    py = int((y_tile - m.y_center) * tile_size + m.height / 2)
-    return (px, py)
-
-
-def main():
-    mcp.run(transport="stdio")
+def main() -> None:
+    mcp.run()
 
 
 if __name__ == "__main__":
